@@ -7,6 +7,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
@@ -298,7 +299,7 @@ class SshConnectionCacheTest {
         inBuilder.await();
 
         var evictor = Thread.startVirtualThread(() -> cache.evictServer(1L));
-        Thread.sleep(100); // the edit has been recorded while the chain is still under construction
+        awaitTrue(() -> cache.epochSnapshot().getOrDefault(1L, 0L) > 0, "the server epoch to move");
         leaveBuilder.countDown();
         t1.join(10_000);
         evictor.join(10_000);
@@ -314,50 +315,44 @@ class SshConnectionCacheTest {
         assertThat(cache.cachedCount()).isEqualTo(1);
     }
 
-    @SneakyThrows
     @Test
     void rebuild_never_lands_in_a_detached_entry() {
-        // T1 builds the chain (builder parked), T2 queues behind it on the entry lock. The cache is then
-        // cleared, which detaches the entry from the map while both are inside it. Neither may store its
-        // chain into the detached entry: such a chain is invisible to sweep/evict/every future acquire,
-        // leaking a live connection and forcing every later command to rebuild. Proof: the chain that ends
-        // up in the cache is the one the cache can see, and the chain built into the detached entry died.
+        // The entry is detached from the map while its chain is being built: a chain stored there would be
+        // invisible to sweep/evict/every future acquire, leaking a live connection and forcing every later
+        // command to rebuild. The builder detaches its own entry, so the race is decided, not raced for.
         SshConnectionCache<String> cache = newCache(Duration.ofMinutes(5), 10, 10);
         AtomicInteger builds = new AtomicInteger();
-        var inBuilder = new CountDownLatch(1);
-        var leaveBuilder = new CountDownLatch(1);
-        var borrowA = new AtomicReference<CachedChain<String>>();
-        var borrowB = new AtomicReference<CachedChain<String>>();
+        var detachOnce = new AtomicBoolean(true);
 
-        var t1 = Thread.startVirtualThread(() -> borrowA.set(cache.acquire(
+        var borrowed = cache.acquire(
                 key("s", 1L),
                 () -> {
                     var name = "chain-" + builds.incrementAndGet();
-                    inBuilder.countDown();
-                    awaitQuietly(leaveBuilder);
+                    if (detachOnce.compareAndSet(true, false)) {
+                        cache.closeAll(); // detaches the entry while this thread holds its lock
+                    }
                     return name;
                 },
-                c -> true)));
-        inBuilder.await();
-
-        var t2 = Thread.startVirtualThread(() -> borrowB.set(
-                cache.acquire(key("s", 1L), () -> "chain-" + builds.incrementAndGet(), c -> true)));
-        Thread.sleep(100); // T2 is now queued behind T1 on the entry lock
-
-        var clearer = Thread.startVirtualThread(cache::closeAll); // detaches the entry now
-        Thread.sleep(100); // the removal has happened; the closer waits on the entry lock
-        leaveBuilder.countDown();
-        t1.join(10_000);
-        t2.join(10_000);
-        clearer.join(10_000);
-
-        cache.release(borrowA.get());
-        cache.release(borrowB.get());
+                c -> true);
+        cache.release(borrowed);
 
         assertThat(builds).as("the chain built into the detached entry was rebuilt").hasValue(2);
         assertThat(closed).as("the chain built into the detached entry died").containsExactly("chain-1");
         assertThat(cache.cachedCount()).as("the surviving chain is visible to the cache").isEqualTo(1);
-        assertThat(borrowB.get().chain()).isEqualTo("chain-2");
+        assertThat(borrowed.chain()).isEqualTo("chain-2");
+    }
+
+    /** Waits for a condition the test cannot observe through a latch, e.g. a counter that moved. */
+    @SneakyThrows
+    private static void awaitTrue(java.util.function.BooleanSupplier condition, String what) {
+        var deadline = System.currentTimeMillis() + 10_000;
+        while (System.currentTimeMillis() < deadline) {
+            if (condition.getAsBoolean()) {
+                return;
+            }
+            Thread.sleep(1);
+        }
+        throw new AssertionError("timed out waiting for " + what);
     }
 
     @ParameterizedTest

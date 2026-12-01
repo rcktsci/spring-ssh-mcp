@@ -78,6 +78,11 @@ class SshConnectionCache<C> {
         return snapshot;
     }
 
+    /**
+     * Convenience for callers that read the servers and build in one step. A caller that reads the
+     * servers itself must use the four-argument form and snapshot the epochs BEFORE the read: a
+     * snapshot taken afterwards would miss the change and cache a chain with stale credentials.
+     */
     CachedChain<C> acquire(ChainKey key, Supplier<C> builder, Predicate<C> alive) {
         return acquire(key, builder, alive, epochSnapshot());
     }

@@ -49,8 +49,10 @@ public class SshService {
     private static final int KEEP_ALIVE_MISSED_BEFORE_DISCONNECT = 5;
 
     /**
-     * How long a TCP connect may take. Without it a black-holed host keeps the connection attempt (and the
-     * cache entry it holds) waiting on the operating system, and an administrator's eviction waits with it.
+     * How long the TCP connect to a hop may take. Without it a black-holed host keeps the connection attempt
+     * (and the cache entry it holds) waiting on the operating system, and an administrator's eviction waits
+     * with it. The timeout covers the direct connect to the first hop; the tunnel hop is opened over an
+     * established transport and is not bounded by it.
      */
     private static final int CONNECT_TIMEOUT_MILLIS = 30_000;
 
