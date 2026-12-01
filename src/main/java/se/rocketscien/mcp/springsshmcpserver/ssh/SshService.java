@@ -178,7 +178,7 @@ public class SshService {
     }
 
     @Scheduled(fixedDelayString = "${ssh.connection-cache.sweep-interval:60s}")
-    void sweepIdleChains() {
+    public void sweepIdleChains() {
         int closedCount = connectionCache.sweep(Instant.now());
         if (closedCount > 0) {
             log.info("Closed {} idle cached SSH chain(s)", closedCount);

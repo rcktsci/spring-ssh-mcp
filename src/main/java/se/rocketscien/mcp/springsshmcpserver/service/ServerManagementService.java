@@ -93,7 +93,9 @@ public class ServerManagementService {
             server.setPrivateKey(privateKey != null ? EncryptionConstants.ENCRYPTED_PREFIX + encryptionService.encrypt(privateKey) : null);
             server.setPrivateKeySecret(privateKeySecret != null ? EncryptionConstants.ENCRYPTED_PREFIX + encryptionService.encrypt(privateKeySecret) : null);
             server.setTotpSecret(encryptOptionalSecret(totpSecret));
-            return serverRepository.save(server);
+            ServerEntity saved = serverRepository.save(server);
+            evictCachedChains(saved);
+            return saved;
         }
 
         ServerEntity server = new ServerEntity();
@@ -129,6 +131,7 @@ public class ServerManagementService {
         ServerEntity server = serverRepository.findByName(name)
                 .orElseThrow(() -> new IllegalArgumentException("Server not found: " + name));
         serverRepository.delete(server);
+        evictCachedChains(server);
     }
 
     public void renameServer(String oldName, String newName) {
@@ -139,6 +142,7 @@ public class ServerManagementService {
         }
         server.setName(newName);
         serverRepository.save(server);
+        evictCachedChains(server);
     }
 
     /**
@@ -207,7 +211,18 @@ public class ServerManagementService {
             server.setTotpSecret(totpSecret.isBlank() ? null : encryptOptionalSecret(totpSecret));
         }
 
-        return serverRepository.save(server);
+        ServerEntity saved = serverRepository.save(server);
+        evictCachedChains(saved);
+        return saved;
+    }
+
+    /**
+     * A server the administrator just changed, deleted, or renamed may no longer be reachable with the
+     * credentials a cached chain authenticated with, so every chain routed through it is closed now, in-flight
+     * commands included. The command that loses its transport fails and the agent retries on a fresh build.
+     */
+    private void evictCachedChains(ServerEntity server) {
+        sshService.evictServer(server.getId());
     }
 
     private void applySecrets(ServerEntity server, String password, String privateKey, String privateKeySecret) {
