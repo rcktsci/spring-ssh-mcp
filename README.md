@@ -13,6 +13,7 @@ MCP server for accessing remote SSH servers.
 - Per-command environment variables (`environmentVariables` argument of `execute`); applied only to that call and not stored in the execution history
 - Command execution timeouts
 - Jump hosts: a server can be reached through another registered server (`connect_via`)
+- Connection reuse: the commands of one agent session reuse the connections instead of reconnecting for every command
 - Transport: Stateless Streamable HTTP
 
 ## Tools
@@ -46,6 +47,37 @@ target's address is read from its own stored record, so a token cannot redirect 
   the target only, because the token never runs commands on the hops — it only passes through them. The hop
   names are still visible in `list_servers`, including for a hop the token is not allowed to execute on.
 - On `PATCH`, an omitted `connectVia` keeps the stored value and an empty string clears it.
+
+## Connection reuse
+
+Every `execute` used to open a fresh SSH connection per hop and close it when the command finished. The connections
+are now kept alive between the commands of one agent session and reused.
+
+- The cache key is the `sessionId` plus the ordered list of servers the command goes through. Keep the `sessionId`
+  constant across the commands of a task — a new `sessionId` means a new connection, by design.
+- A jump-host chain is one entry with one connection per hop: `app → bastion → target` holds three connections and
+  reuses all three.
+- Parallel commands of one session share the connections; the additional SSH sessions are multiplexed over the same
+  transport.
+- A connection that died between commands is detected before the next command runs and rebuilt, so the command
+  succeeds. A connection that dies *during* a command fails that command with a connection error.
+- An idle chain is closed after `ssh.connection-cache.idle-ttl` (5 minutes by default) and rebuilt on demand.
+- The keep-alive (`keepalive@openssh.com`, every 30 seconds by default) keeps a cached connection alive through NAT
+  and firewalls instead of letting it go stale unnoticed.
+
+Editing a server closes the chains that run through it, so the next command reconnects with the new credentials — no
+chain keeps serving a credential that was just revoked. A command that was already running over such a chain fails
+with a connection error, and an edit that lands while a connection is being established aborts that command with
+"server configuration changed while connecting, retry the command" rather than caching a connection authenticated with
+the old credentials.
+
+| Property | Default | Meaning |
+|---|---|---|
+| `ssh.connection-cache.idle-ttl` | `5m` | how long an unused chain stays open before the sweep closes it |
+| `ssh.connection-cache.keep-alive-interval` | `30s` | how often an open connection asks the server whether it is alive (minimum 1s) |
+| `ssh.connection-cache.max-chains-per-session` | `10` | chains one `sessionId` may hold at once |
+| `ssh.connection-cache.max-chains-total` | `100` | chains the whole server may hold at once |
+| `ssh.connection-cache.sweep-interval` | `60s` | how often the idle sweep runs |
 
 ## OTP (TOTP) autopilot
 
@@ -94,7 +126,7 @@ The image is published from `main` on every push as
 `ghcr.io/rcktsci/spring-ssh-mcp:<date>`, e.g. pull the latest release with:
 
 ```sh
-docker pull ghcr.io/rcktsci/spring-ssh-mcp:2026-11-23
+docker pull ghcr.io/rcktsci/spring-ssh-mcp:2026-12-02
 ```
 
 ## MCP protocol
