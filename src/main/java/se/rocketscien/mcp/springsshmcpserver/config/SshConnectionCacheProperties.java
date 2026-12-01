@@ -24,5 +24,10 @@ public record SshConnectionCacheProperties(Duration idleTtl,
         maxChainsPerSession = maxChainsPerSession > 0 ? maxChainsPerSession : 10;
         maxChainsTotal = maxChainsTotal > 0 ? maxChainsTotal : 100;
         sweepInterval = sweepInterval != null ? sweepInterval : Duration.ofSeconds(60);
+        // SSHJ counts the keep-alive interval in whole seconds and starts the keep-alive thread only when
+        // it is positive, so a shorter interval would silently disable it instead of keeping the NAT alive.
+        if (keepAliveInterval.compareTo(Duration.ofSeconds(1)) < 0) {
+            throw new IllegalArgumentException("keepAliveInterval must be at least 1 second, got " + keepAliveInterval);
+        }
     }
 }

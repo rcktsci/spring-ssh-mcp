@@ -4,10 +4,12 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
@@ -20,8 +22,8 @@ import java.util.function.Supplier;
  *
  * <p>Concurrency model: one {@link Entry} per key, holding the chain and an in-use counter under its own
  * lock. The lock is held for borrow, rebuild and return only; execution happens outside it so parallel
- * commands multiplex over one chain. A chain is rebuilt when the liveness check fails, and closed by the
- * idle sweep (never while in use), by {@link #evictServer} (even while in use: an administrator changed
+ * commands multiplex over one chain. A chain is rebuilt when the liveness check fails, and closed by
+ * the idle sweep (never while in use), by {@link #evictServer} (even while in use: an administrator changed
  * a server the chain runs through, and letting a stale authentication live is worse than failing the
  * command in flight), or by {@link #closeAll}.
  *
@@ -29,14 +31,28 @@ import java.util.function.Supplier;
  * selects a victim with {@code tryLock} only and closes it outside the monitor, so an acquire that holds
  * its entry lock and waits for capacity cannot deadlock against an eviction that holds capacity.
  *
+ * <p>Detached entries: an entry can leave the map while a thread waits for its lock (an eviction, an
+ * invalidation, a sweep). A chain built into a detached entry would be invisible to the cache — never
+ * swept, never evicted, never reused — so the acquire re-checks the mapping before and after the build
+ * and starts over when the entry it holds is no longer the mapped one.
+ *
+ * <p>Configuration epochs: every server carries a counter that moves when an administrator changes it.
+ * The caller snapshots the epochs before it reads the servers and hands the snapshot to the acquire; a
+ * chain built while an epoch moved was authenticated against a configuration that no longer exists, so it
+ * is closed instead of cached.
+ *
  * @param <C> the built chain type
  */
 class SshConnectionCache<C> {
+
+    /** How many times an acquire may restart after its entry was detached under it. */
+    private static final int MAX_ACQUIRE_ATTEMPTS = 8;
 
     private final Duration idleTtl;
     private final int maxPerSession;
     private final int maxTotal;
     private final Map<ChainKey, Entry<C>> entries = new ConcurrentHashMap<>();
+    private final Map<Long, AtomicLong> serverEpochs = new ConcurrentHashMap<>();
     private final Object capacityLock = new Object();
     private final AtomicReference<Consumer<C>> closer = new AtomicReference<>(chain -> {
     });
@@ -52,24 +68,65 @@ class SshConnectionCache<C> {
         this.closer.set(closer);
     }
 
+    /**
+     * The epochs of the servers, to be read before the servers themselves. A chain built from entities
+     * that were read before an administrator's edit must not survive that edit.
+     */
+    Map<Long, Long> epochSnapshot() {
+        var snapshot = new HashMap<Long, Long>();
+        serverEpochs.forEach((id, epoch) -> snapshot.put(id, epoch.get()));
+        return snapshot;
+    }
+
     CachedChain<C> acquire(ChainKey key, Supplier<C> builder, Predicate<C> alive) {
-        Entry<C> entry = entries.computeIfAbsent(key, Entry::new);
-        entry.lock.lock();
-        try {
-            if (entry.chain != null && !alive.test(entry.chain)) {
-                closeQuietly(entry.chain);
-                entry.chain = null;
+        return acquire(key, builder, alive, epochSnapshot());
+    }
+
+    /**
+     * Borrows the chain of {@code key}, building it when there is none. {@code epochsAtRead} holds the
+     * epoch of the servers as the caller read them; when an epoch moved while the chain was built, the
+     * chain authenticated against a configuration that no longer exists, so it is closed and
+     * {@link StaleConfigException} is thrown.
+     */
+    CachedChain<C> acquire(ChainKey key, Supplier<C> builder, Predicate<C> alive, Map<Long, Long> epochsAtRead) {
+        for (int attempt = 0; attempt < MAX_ACQUIRE_ATTEMPTS; attempt++) {
+            Entry<C> entry = entries.computeIfAbsent(key, Entry::new);
+            entry.lock.lock();
+            try {
+                if (entries.get(key) != entry) {
+                    // The entry was detached while this thread waited for its lock. Building into it
+                    // would produce a chain the cache cannot see, so start over on the current entry.
+                    continue;
+                }
+                if (entry.chain != null && !alive.test(entry.chain)) {
+                    closeQuietly(entry.chain);
+                    entry.chain = null;
+                }
+                if (entry.chain == null) {
+                    makeRoom(key);
+                    C built = builder.get();
+                    if (changedSince(key, epochsAtRead)) {
+                        // The servers were reconfigured while this chain was being built: it authenticated
+                        // with credentials that no longer exist, so it must not enter the cache.
+                        closeQuietly(built);
+                        throw new StaleConfigException();
+                    }
+                    if (entries.get(key) != entry) {
+                        // Detached while the chain was being built: the chain would be an orphan.
+                        closeQuietly(built);
+                        continue;
+                    }
+                    entry.chain = built;
+                }
+                entry.inUse++;
+                entry.lastUsedAt = Instant.now();
+                return new CachedChain<>(entry, entry.chain);
+            } finally {
+                entry.lock.unlock();
             }
-            if (entry.chain == null) {
-                makeRoom(key);
-                entry.chain = builder.get();
-            }
-            entry.inUse++;
-            entry.lastUsedAt = Instant.now();
-            return new CachedChain<>(entry, entry.chain);
-        } finally {
-            entry.lock.unlock();
         }
+        throw new IllegalStateException(
+                "SSH connection cache entry was evicted repeatedly while connecting, retry the command");
     }
 
     void release(CachedChain<C> borrowed) {
@@ -104,8 +161,13 @@ class SshConnectionCache<C> {
         }
     }
 
-    /** Drops every chain routed through {@code serverId}, in-use included: its credentials may be stale. */
+    /**
+     * Drops every chain routed through {@code serverId}, in-use included: its credentials may be stale.
+     * The server's epoch moves first, so a chain that is still being built for it is discarded instead of
+     * cached with the pre-edit configuration.
+     */
     void evictServer(Long serverId) {
+        serverEpochs.computeIfAbsent(serverId, id -> new AtomicLong()).incrementAndGet();
         for (Map.Entry<ChainKey, Entry<C>> mapEntry : entries.entrySet()) {
             if (mapEntry.getKey().serverIds().contains(serverId)) {
                 Entry<C> entry = mapEntry.getValue();
@@ -116,12 +178,18 @@ class SshConnectionCache<C> {
         }
     }
 
-    /** Closes and removes idle chains older than the TTL; in-use chains are left alone. */
+    /**
+     * Closes and removes idle chains older than the TTL. In-use chains are left alone, and so are chains
+     * that are being built: their entry lock is held, and removing the entry would discard a connection
+     * that is about to become usable.
+     */
     int sweep(Instant now) {
         int closedCount = 0;
         for (Map.Entry<ChainKey, Entry<C>> mapEntry : entries.entrySet()) {
             Entry<C> entry = mapEntry.getValue();
-            entry.lock.lock();
+            if (!entry.lock.tryLock()) {
+                continue;
+            }
             try {
                 if (entry.inUse > 0) {
                     continue;
@@ -157,6 +225,10 @@ class SshConnectionCache<C> {
     /**
      * Must be called with the acquiring entry's lock held, before the build that needs room. Evicts the
      * oldest idle chain until the new one fits, or rejects the build when everything is in use.
+     *
+     * <p>The two caps are checked one after the other, so a build rejected by the second cap may already
+     * have evicted a chain for the first one. That chain was idle and would have been evicted or expired
+     * anyway; the next command rebuilds it.
      */
     private void makeRoom(ChainKey key) {
         List<C> toClose = new ArrayList<>();
@@ -234,6 +306,19 @@ class SshConnectionCache<C> {
         return false;
     }
 
+    /** Whether a server the chain runs through was reconfigured after the caller read it. */
+    private boolean changedSince(ChainKey key, Map<Long, Long> epochsAtRead) {
+        for (Long serverId : key.serverIds()) {
+            var epoch = serverEpochs.get(serverId);
+            long current = epoch == null ? 0L : epoch.get();
+            long read = epochsAtRead.getOrDefault(serverId, 0L);
+            if (current != read) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void closeEntry(Entry<C> entry) {
         entry.lock.lock();
         try {
@@ -247,6 +332,9 @@ class SshConnectionCache<C> {
     }
 
     private void closeQuietly(C chain) {
+        if (chain == null) {
+            return;
+        }
         try {
             closer.get().accept(chain);
         } catch (RuntimeException _) {
@@ -275,6 +363,17 @@ class SshConnectionCache<C> {
 
         C chain() {
             return chain;
+        }
+    }
+
+    /**
+     * The chain was built against a server configuration that changed while it was being built, so it
+     * authenticated with credentials that no longer exist. It is closed instead of cached.
+     */
+    static final class StaleConfigException extends RuntimeException {
+
+        StaleConfigException() {
+            super("SSH server configuration changed while the connection was being established");
         }
     }
 

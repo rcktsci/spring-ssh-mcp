@@ -269,13 +269,18 @@ public class ServerManagementService {
 
     public ExecutionHistoryEntity execute(String sessionId, String name, String command, Integer timeoutSeconds,
                                           Map<String, String> environmentVariables) {
+        // The configuration epochs are read before the servers themselves. A chain built from servers that
+        // were read before an administrator's edit must not survive that edit: the epoch moved, so the
+        // chain is closed instead of cached.
+        var epochs = sshService.epochSnapshot();
+
         ServerEntity server = serverRepository.findByName(name)
                 .orElseThrow(() -> new IllegalArgumentException("Server not found: " + name));
 
         int timeout = timeoutSeconds != null && timeoutSeconds > 0 ? timeoutSeconds : DEFAULT_TIMEOUT;
 
         SshService.SshExecutionResult result = sshService.executeCommand(
-                resolveChain(server), command, timeout, environmentVariables, sessionId
+                resolveChain(server), command, timeout, environmentVariables, sessionId, epochs
         );
 
         ExecutionHistoryEntity exec = new ExecutionHistoryEntity();

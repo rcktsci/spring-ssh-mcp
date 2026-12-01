@@ -8,11 +8,16 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 
 import lombok.SneakyThrows;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import se.rocketscien.mcp.springsshmcpserver.config.SshConnectionCacheProperties;
+import se.rocketscien.mcp.springsshmcpserver.ssh.SshConnectionCache.CachedChain;
 import se.rocketscien.mcp.springsshmcpserver.ssh.SshConnectionCache.ChainKey;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -239,6 +244,10 @@ class SshConnectionCacheTest {
                             } catch (IllegalStateException full) {
                                 // The only legal rejection under contention: everything in use and no room.
                                 assertThat(full).hasMessageContaining("connection cache is full");
+                            } catch (SshConnectionCache.StaleConfigException stale) {
+                                // Also legal: the server was reconfigured while this chain was being built,
+                                // so the chain was refused instead of cached with the pre-edit credentials.
+                                assertThat(stale).hasMessageContaining("configuration changed");
                             }
                         }
                         if (worker % 5 == 0) {
@@ -259,5 +268,103 @@ class SshConnectionCacheTest {
             assertThat(t.isAlive()).as("worker finished").isFalse();
         }
         assertThat(errors).isEmpty();
+    }
+
+    @SneakyThrows
+    @Test
+    void eviction_during_a_build_discards_the_stale_chain() {
+        // The spec's "no stale credentials" guarantee must not have a build-duration-wide window: when a
+        // server edit lands while a chain is still being authenticated, the freshly built chain was
+        // authenticated against the pre-edit configuration and must not enter the cache.
+        SshConnectionCache<String> cache = newCache(Duration.ofMinutes(5), 10, 10);
+        var epochsAtRead = cache.epochSnapshot();
+        AtomicInteger builds = new AtomicInteger();
+        var inBuilder = new CountDownLatch(1);
+        var leaveBuilder = new CountDownLatch(1);
+        var failure = new AtomicReference<Throwable>();
+
+        var t1 = Thread.startVirtualThread(() -> {
+            try {
+                cache.acquire(key("s", 1L), () -> {
+                    builds.incrementAndGet();
+                    inBuilder.countDown();
+                    awaitQuietly(leaveBuilder);
+                    return "stale-chain";
+                }, c -> true, epochsAtRead);
+            } catch (Throwable ex) {
+                failure.set(ex);
+            }
+        });
+        inBuilder.await();
+
+        var evictor = Thread.startVirtualThread(() -> cache.evictServer(1L));
+        Thread.sleep(100); // the edit has been recorded while the chain is still under construction
+        leaveBuilder.countDown();
+        t1.join(10_000);
+        evictor.join(10_000);
+
+        assertThat(failure.get()).isInstanceOf(SshConnectionCache.StaleConfigException.class);
+        assertThat(closed).containsExactly("stale-chain"); // the pre-edit chain was closed, not cached
+        assertThat(cache.cachedCount()).isZero();
+
+        var fresh = cache.acquire(key("s", 1L), () -> "chain-" + builds.incrementAndGet(), c -> true,
+                                  cache.epochSnapshot());
+        cache.release(fresh);
+        assertThat(builds).hasValue(2);
+        assertThat(cache.cachedCount()).isEqualTo(1);
+    }
+
+    @SneakyThrows
+    @Test
+    void rebuild_never_lands_in_a_detached_entry() {
+        // T1 builds the chain (builder parked), T2 queues behind it on the entry lock. The cache is then
+        // cleared, which detaches the entry from the map while both are inside it. Neither may store its
+        // chain into the detached entry: such a chain is invisible to sweep/evict/every future acquire,
+        // leaking a live connection and forcing every later command to rebuild. Proof: the chain that ends
+        // up in the cache is the one the cache can see, and the chain built into the detached entry died.
+        SshConnectionCache<String> cache = newCache(Duration.ofMinutes(5), 10, 10);
+        AtomicInteger builds = new AtomicInteger();
+        var inBuilder = new CountDownLatch(1);
+        var leaveBuilder = new CountDownLatch(1);
+        var borrowA = new AtomicReference<CachedChain<String>>();
+        var borrowB = new AtomicReference<CachedChain<String>>();
+
+        var t1 = Thread.startVirtualThread(() -> borrowA.set(cache.acquire(
+                key("s", 1L),
+                () -> {
+                    var name = "chain-" + builds.incrementAndGet();
+                    inBuilder.countDown();
+                    awaitQuietly(leaveBuilder);
+                    return name;
+                },
+                c -> true)));
+        inBuilder.await();
+
+        var t2 = Thread.startVirtualThread(() -> borrowB.set(
+                cache.acquire(key("s", 1L), () -> "chain-" + builds.incrementAndGet(), c -> true)));
+        Thread.sleep(100); // T2 is now queued behind T1 on the entry lock
+
+        var clearer = Thread.startVirtualThread(cache::closeAll); // detaches the entry now
+        Thread.sleep(100); // the removal has happened; the closer waits on the entry lock
+        leaveBuilder.countDown();
+        t1.join(10_000);
+        t2.join(10_000);
+        clearer.join(10_000);
+
+        cache.release(borrowA.get());
+        cache.release(borrowB.get());
+
+        assertThat(builds).as("the chain built into the detached entry was rebuilt").hasValue(2);
+        assertThat(closed).as("the chain built into the detached entry died").containsExactly("chain-1");
+        assertThat(cache.cachedCount()).as("the surviving chain is visible to the cache").isEqualTo(1);
+        assertThat(borrowB.get().chain()).isEqualTo("chain-2");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"PT0.5S", "PT0S"})
+    void keepAliveInterval_below_one_second_is_rejected(String raw) {
+        assertThatThrownBy(() -> new SshConnectionCacheProperties(null, Duration.parse(raw), 0, 0, null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("keepAliveInterval");
     }
 }

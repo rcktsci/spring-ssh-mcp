@@ -2,7 +2,6 @@ package se.rocketscien.mcp.springsshmcpserver.tests.tools;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.context.SpringBootTest;
 
 import se.rocketscien.mcp.springsshmcpserver.service.ServerManagementService;
 import se.rocketscien.mcp.springsshmcpserver.ssh.SshService;

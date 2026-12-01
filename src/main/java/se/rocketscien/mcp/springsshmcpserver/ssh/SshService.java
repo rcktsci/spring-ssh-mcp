@@ -48,6 +48,12 @@ public class SshService {
 
     private static final int KEEP_ALIVE_MISSED_BEFORE_DISCONNECT = 5;
 
+    /**
+     * How long a TCP connect may take. Without it a black-holed host keeps the connection attempt (and the
+     * cache entry it holds) waiting on the operating system, and an administrator's eviction waits with it.
+     */
+    private static final int CONNECT_TIMEOUT_MILLIS = 30_000;
+
     private final SecretEncryptionService encryptionService;
     private final SshConnectionCacheProperties cacheProperties;
 
@@ -72,9 +78,14 @@ public class SshService {
      *
      * <p>Connections are cached per {@code sessionId} and chain, so consecutive commands of one agent session
      * reuse one connection build; a chain that failed liveness or died mid-flight is rebuilt on the next call.
+     *
+     * @param epochsAtRead the server configuration epochs as of the moment the caller read the chain. When an
+     *                     epoch moves while the chain is being built, the chain authenticated with credentials
+     *                     that no longer exist: it is closed instead of cached.
      */
     public SshExecutionResult executeCommand(List<ServerEntity> chain, String command, int timeoutSeconds,
-                                             Map<String, String> environmentVariables, String sessionId) {
+                                             Map<String, String> environmentVariables, String sessionId,
+                                             Map<Long, Long> epochsAtRead) {
         String effectiveCommand = withEnvironmentVariables(command, environmentVariables);
         ensurePayloadFits(effectiveCommand);
 
@@ -93,7 +104,7 @@ public class SshService {
             borrowed = connectionCache.acquire(key, () -> {
                 built.set(true);
                 return buildChain(chain);
-            }, SshService::isAlive);
+            }, SshService::isAlive, epochsAtRead);
             if (!built.get()) {
                 log.info("Reusing cached connection chain to {}:{}", host, port);
             }
@@ -105,6 +116,12 @@ public class SshService {
             log.error("SSH I/O failure on {}:{} - {}", host, port, describe(cause), cause);
             throw new RuntimeException("SSH connection error (connection lost or channel rejected): "
                     + describe(cause), ex);
+        } catch (SshConnectionCache.StaleConfigException ex) {
+            // The chain was built against a configuration that no longer exists; it was closed instead of
+            // cached. The command did not run, so the agent retries with the new configuration.
+            log.warn("SSH server configuration changed while connecting to {}:{} - the command was not executed",
+                     host, port);
+            throw new RuntimeException("SSH server configuration changed while connecting, retry the command", ex);
         } catch (Exception ex) {
             if (borrowed != null) {
                 connectionCache.invalidate(borrowed);
@@ -175,6 +192,14 @@ public class SshService {
         return chainBuildCount.get();
     }
 
+    /**
+     * The configuration epochs of the servers, to be read before the servers themselves: a chain built
+     * from entities that were read before an edit must not outlive that edit.
+     */
+    public Map<Long, Long> epochSnapshot() {
+        return connectionCache.epochSnapshot();
+    }
+
     public int cachedChainCount() {
         return connectionCache.cachedCount();
     }
@@ -207,6 +232,7 @@ public class SshService {
         config.setKeepAliveProvider(KeepAliveProvider.KEEP_ALIVE);
         SSHClient client = new SSHClient(config);
         client.addHostKeyVerifier(new PromiscuousVerifier());
+        client.setConnectTimeout(CONNECT_TIMEOUT_MILLIS);
         var keepAlive = client.getConnection().getKeepAlive();
         keepAlive.setKeepAliveInterval((int) keepAliveIntervalSeconds);
         if (keepAlive instanceof KeepAliveRunner runner) {
