@@ -126,7 +126,7 @@ The image is published from `main` on every push as
 `ghcr.io/rcktsci/spring-ssh-mcp:<date>`, e.g. pull the latest release with:
 
 ```sh
-docker pull ghcr.io/rcktsci/spring-ssh-mcp:2026-12-02
+docker pull ghcr.io/rcktsci/spring-ssh-mcp:2026-12-01
 ```
 
 ## MCP protocol
