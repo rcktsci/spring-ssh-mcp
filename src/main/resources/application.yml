@@ -42,6 +42,14 @@ spring:
 encryption:
   master-key: ${ENCRYPTION_MASTER_KEY:default-dev-key-for-testing-only-32chars}
 
+ssh:
+  connection-cache:
+    idle-ttl: 5m
+    keep-alive-interval: 30s
+    max-chains-per-session: 10
+    max-chains-total: 100
+    sweep-interval: 60s
+
 bootstrap:
   admin-token:
     enabled: ${BOOTSTRAP_ADMIN_TOKEN:true}

@@ -2,14 +2,19 @@ package se.rocketscien.mcp.springsshmcpserver.tests.tools;
 
 import lombok.SneakyThrows;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
 
 import java.util.Map;
 
+import se.rocketscien.mcp.springsshmcpserver.ssh.SshService;
 import se.rocketscien.mcp.springsshmcpserver.tests.BaseCallToolTest;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 class ExecuteTest extends BaseCallToolTest {
+
+    @Autowired
+    private SshService sshService;
 
     @Test
     void basic_success() {
@@ -72,21 +77,61 @@ class ExecuteTest extends BaseCallToolTest {
     @Test
     void same_session_id_reuses_connection() {
         addServerConnection("test-ssh");
+        long before = sshService.chainBuildCount();
         var e1 = getExecResult(execute("test-ssh", "echo first", "reuse-session", 10));
         var e2 = getExecResult(execute("test-ssh", "echo second", "reuse-session", 10));
         assertThat(e1.get("stdout").asText().trim()).isEqualTo("first");
         assertThat(e2.get("stdout").asText().trim()).isEqualTo("second");
         assertThat(e1.get("exit_code").asInt()).isEqualTo(0);
         assertThat(e2.get("exit_code").asInt()).isEqualTo(0);
+        assertThat(sshService.chainBuildCount() - before).isEqualTo(1);
+    }
+
+    @SneakyThrows
+    @Test
+    void parallel_commands_of_one_session_build_connection_once() {
+        addServerConnection("test-ssh");
+        long before = sshService.chainBuildCount();
+
+        var results = new tools.jackson.databind.JsonNode[2];
+        var threads = new Thread[2];
+        for (int i = 0; i < 2; i++) {
+            int index = i;
+            threads[i] = Thread.startVirtualThread(() ->
+                    results[index] = getExecResult(execute("test-ssh", "echo p" + index, "parallel-session", 15)));
+        }
+        for (Thread thread : threads) {
+            thread.join();
+        }
+
+        assertThat(results[0].get("stdout").asText().trim()).isEqualTo("p0");
+        assertThat(results[1].get("stdout").asText().trim()).isEqualTo("p1");
+        assertThat(results[0].get("exit_code").asInt()).isEqualTo(0);
+        assertThat(results[1].get("exit_code").asInt()).isEqualTo(0);
+        assertThat(sshService.chainBuildCount() - before).isEqualTo(1);
+    }
+
+    @Test
+    void command_after_timeout_reuses_the_transport() {
+        addServerConnection("test-ssh");
+        long before = sshService.chainBuildCount();
+        var timedOut = getExecResult(execute("test-ssh", "sleep 5", "timeout-transport", 1));
+        assertThat(timedOut.get("timed_out").asBoolean()).isTrue();
+
+        var after = getExecResult(execute("test-ssh", "echo ok", "timeout-transport", 10));
+        assertThat(after.get("stdout").asText().trim()).isEqualTo("ok");
+        assertThat(sshService.chainBuildCount() - before).isEqualTo(1);
     }
 
     @Test
     void different_session_ids_different_connections() {
         addServerConnection("test-ssh");
+        long before = sshService.chainBuildCount();
         var e1 = getExecResult(execute("test-ssh", "whoami", "session-a", 10));
         var e2 = getExecResult(execute("test-ssh", "whoami", "session-b", 10));
         assertThat(e1.get("stdout").asText().trim()).isEqualTo("root");
         assertThat(e2.get("stdout").asText().trim()).isEqualTo("root");
+        assertThat(sshService.chainBuildCount() - before).isEqualTo(2);
     }
 
     @Test

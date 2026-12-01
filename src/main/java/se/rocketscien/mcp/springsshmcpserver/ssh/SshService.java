@@ -3,17 +3,20 @@ package se.rocketscien.mcp.springsshmcpserver.ssh;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayDeque;
+import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
+import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
+import net.schmizz.keepalive.KeepAliveRunner;
 import net.schmizz.sshj.SSHClient;
 import net.schmizz.sshj.connection.channel.direct.Session;
 import net.schmizz.sshj.transport.verification.PromiscuousVerifier;
@@ -26,17 +29,35 @@ import net.schmizz.sshj.userauth.method.AuthPublickey;
 import net.schmizz.sshj.userauth.password.PasswordFinder;
 import net.schmizz.sshj.userauth.password.Resource;
 import org.jspecify.annotations.NonNull;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
+import se.rocketscien.mcp.springsshmcpserver.config.SshConnectionCacheProperties;
 import se.rocketscien.mcp.springsshmcpserver.domain.ServerEntity;
 import se.rocketscien.mcp.springsshmcpserver.service.SecretEncryptionService;
+import se.rocketscien.mcp.springsshmcpserver.ssh.SshConnectionCache.CachedChain;
+import se.rocketscien.mcp.springsshmcpserver.ssh.SshConnectionCache.ChainKey;
 
 @Service
 @Slf4j
 @RequiredArgsConstructor
 public class SshService {
 
+    private static final int KEEP_ALIVE_MISSED_BEFORE_DISCONNECT = 5;
+
     private final SecretEncryptionService encryptionService;
+    private final SshConnectionCacheProperties cacheProperties;
+
+    private final AtomicLong chainBuildCount = new AtomicLong();
+    private SshConnectionCache<List<SSHClient>> connectionCache;
+
+    @PostConstruct
+    void initConnectionCache() {
+        connectionCache = new SshConnectionCache<>(cacheProperties.idleTtl(),
+                                                   cacheProperties.maxChainsPerSession(),
+                                                   cacheProperties.maxChainsTotal());
+        connectionCache.setCloser(clients -> clients.forEach(SshService::closeQuietly));
+    }
 
     public record SshExecutionResult(String stdout, int exitCode, boolean timedOut) {
     }
@@ -45,9 +66,12 @@ public class SshService {
      * Runs {@code command} on {@code target}, reached through {@code chain}. The chain holds every server the
      * connection passes through, in connect order, with the target last; a single entry is a direct connection.
      * Each hop is a separate SSH connection authenticated with that server's own credentials.
+     *
+     * <p>Connections are cached per {@code sessionId} and chain, so consecutive commands of one agent session
+     * reuse one connection build; a chain that failed liveness or died mid-flight is rebuilt on the next call.
      */
     public SshExecutionResult executeCommand(List<ServerEntity> chain, String command, int timeoutSeconds,
-                                             Map<String, String> environmentVariables) {
+                                             Map<String, String> environmentVariables, String sessionId) {
         String effectiveCommand = withEnvironmentVariables(command, environmentVariables);
         ensurePayloadFits(effectiveCommand);
 
@@ -59,30 +83,51 @@ public class SshService {
                  chain.size() == 1 ? "a direct connection" : (chain.size() - 1) + " jump host(s)", envCount,
                  abbreviate(command));
 
+        var key = new ChainKey(sessionId, chain.stream().map(ServerEntity::getId).toList());
+        CachedChain<List<SSHClient>> borrowed = null;
         try {
-            return executeChain(chain, effectiveCommand, timeoutSeconds);
-        } catch (IOException ex) {
-            log.error("SSH I/O failure on {}:{} - {}", host, port, describe(ex), ex);
-            throw new RuntimeException("SSH connection error (connection lost or channel rejected): " + describe(ex), ex);
+            borrowed = connectionCache.acquire(key, () -> buildChain(chain), SshService::isAlive);
+            var clients = borrowed.chain();
+            return executeInternal(clients.get(clients.size() - 1), effectiveCommand, timeoutSeconds);
+        } catch (ChainBuildException ex) {
+            if (borrowed != null) {
+                connectionCache.invalidate(key);
+            }
+            Throwable cause = ex.getCause();
+            log.error("SSH I/O failure on {}:{} - {}", host, port, describe(cause), cause);
+            throw new RuntimeException("SSH connection error (connection lost or channel rejected): "
+                    + describe(cause), ex);
         } catch (Exception ex) {
+            if (borrowed != null) {
+                connectionCache.invalidate(key);
+            }
+            // executeInternal throws IOException sneakily; both are the lost-connection branch.
+            if (ex instanceof IOException) {
+                log.error("SSH I/O failure on {}:{} - {}", host, port, describe(ex), ex);
+                throw new RuntimeException("SSH connection error (connection lost or channel rejected): "
+                        + describe(ex), ex);
+            }
             log.error("SSH execution failed on {}:{} - {}", host, port, describe(ex), ex);
             throw new RuntimeException("SSH execution failed: " + describe(ex), ex);
+        } finally {
+            if (borrowed != null) {
+                connectionCache.release(borrowed);
+            }
         }
     }
 
     /**
-     * Opens one connection per hop and runs the command on the last one. The clients are pushed before their
-     * first fallible call, so the {@code finally} always owns them, and popped in reverse: the target is
-     * closed before the jump hosts it was tunnelled through.
+     * Opens one connection per hop and authenticates each, newest last. On any failure the partial chain is
+     * closed here, so a chain handed to the cache is always complete. A hop that cannot be reached or
+     * authenticated is reported as {@link ChainBuildException} carrying the original {@link IOException}.
      */
-    private SshExecutionResult executeChain(List<ServerEntity> chain, String command, int timeoutSeconds)
-            throws IOException {
-        Deque<SSHClient> clients = new ArrayDeque<>();
+    private List<SSHClient> buildChain(List<ServerEntity> chain) {
+        var clients = new ArrayList<SSHClient>(chain.size());
         try {
             SSHClient previous = null;
             for (ServerEntity hop : chain) {
                 SSHClient client = newClient();
-                clients.push(client);
+                clients.add(client);
                 if (previous == null) {
                     log.info("Connecting to {}:{} as {}", hop.getHost(), hop.getPort(), hop.getUsername());
                     client.connect(hop.getHost(), hop.getPort());
@@ -92,15 +137,57 @@ public class SshService {
                 }
                 log.info("Connected successfully to {}:{}", hop.getHost(), hop.getPort());
                 authenticate(client, hop);
+                var keepAlive = client.getConnection().getKeepAlive();
+                keepAlive.setKeepAliveInterval((int) cacheProperties.keepAliveInterval().toSeconds());
+                if (keepAlive instanceof KeepAliveRunner runner) {
+                    runner.setMaxAliveCount(KEEP_ALIVE_MISSED_BEFORE_DISCONNECT);
+                }
                 previous = client;
             }
-
-            return executeInternal(clients.peek(), command, timeoutSeconds);
-        } finally {
-            while (!clients.isEmpty()) {
-                closeQuietly(clients.pop());
-            }
+            chainBuildCount.incrementAndGet();
+            return clients;
+        } catch (IOException ex) {
+            clients.forEach(SshService::closeQuietly);
+            throw new ChainBuildException(ex);
         }
+    }
+
+    private static final class ChainBuildException extends RuntimeException {
+
+        ChainBuildException(IOException cause) {
+            super(cause);
+        }
+    }
+
+    private static boolean isAlive(List<SSHClient> clients) {
+        return clients.stream().allMatch(SSHClient::isConnected);
+    }
+
+    /** Chains that finished building but sit unused beyond the idle TTL, and every closed transport. */
+    public long chainBuildCount() {
+        return chainBuildCount.get();
+    }
+
+    public int cachedChainCount() {
+        return connectionCache.cachedCount();
+    }
+
+    /** Drops every cached chain routed through {@code serverId}: its credentials may be stale. */
+    public void evictServer(Long serverId) {
+        connectionCache.evictServer(serverId);
+    }
+
+    @Scheduled(fixedDelayString = "${ssh.connection-cache.sweep-interval:60s}")
+    void sweepIdleChains() {
+        int closedCount = connectionCache.sweep(Instant.now());
+        if (closedCount > 0) {
+            log.info("Closed {} idle cached SSH chain(s)", closedCount);
+        }
+    }
+
+    @PreDestroy
+    void shutdown() {
+        connectionCache.closeAll();
     }
 
     private static SSHClient newClient() {

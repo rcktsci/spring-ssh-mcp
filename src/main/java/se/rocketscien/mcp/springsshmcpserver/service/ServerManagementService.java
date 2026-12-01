@@ -253,7 +253,7 @@ public class ServerManagementService {
         int timeout = timeoutSeconds != null && timeoutSeconds > 0 ? timeoutSeconds : DEFAULT_TIMEOUT;
 
         SshService.SshExecutionResult result = sshService.executeCommand(
-                resolveChain(server), command, timeout, environmentVariables
+                resolveChain(server), command, timeout, environmentVariables, sessionId
         );
 
         ExecutionHistoryEntity exec = new ExecutionHistoryEntity();
