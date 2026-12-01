@@ -134,6 +134,13 @@ public class ServerManagementService {
         evictCachedChains(server);
     }
 
+    public void removeServerById(Long id) {
+        ServerEntity server = serverRepository.findById(id)
+                .orElseThrow(() -> new IllegalArgumentException("Server not found: " + id));
+        serverRepository.delete(server);
+        evictCachedChains(server);
+    }
+
     public void renameServer(String oldName, String newName) {
         ServerEntity server = serverRepository.findByName(oldName)
                 .orElseThrow(() -> new IllegalArgumentException("Server not found: " + oldName));

@@ -172,4 +172,92 @@ class SshConnectionCacheTest {
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("connection cache is full");
     }
+
+    @SneakyThrows
+    @Test
+    void capacity_guard_never_evicts_a_chain_being_built() {
+        // Two sessions, a global cap of one. Session s1 is mid-build (builder parked); session s2 needs
+        // room and must not be able to close the in-flight chain of s1 while it is still being built.
+        SshConnectionCache<String> cache = newCache(Duration.ofMinutes(5), 10, 1);
+        AtomicInteger builds = new AtomicInteger();
+        var inBuilder = new CountDownLatch(1);
+        var leaveBuilder = new CountDownLatch(1);
+
+        var s1 = Thread.startVirtualThread(() -> cache.acquire(
+                key("s1", 1L),
+                () -> {
+                    builds.incrementAndGet();
+                    inBuilder.countDown();
+                    awaitQuietly(leaveBuilder);
+                    return "s1-chain";
+                },
+                c -> true));
+        inBuilder.await();
+
+        // s2 must fail with the cache-full error, never evict the in-flight s1 build.
+        assertThatThrownBy(() -> cache.acquire(key("s2", 2L), () -> "s2-chain", c -> true))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("connection cache is full");
+        assertThat(closed).isEmpty();
+
+        leaveBuilder.countDown();
+        s1.join();
+    }
+
+    @SneakyThrows
+    @Test
+    void concurrent_acquire_sweep_and_evict_do_not_deadlock() {
+        SshConnectionCache<String> cache = newCache(Duration.ofMillis(1), 4, 8);
+        AtomicInteger builds = new AtomicInteger();
+        // The closer parks briefly, widening the window where one thread holds the capacity lock while
+        // closing, which is where the entry-lock / capacity-lock inversion used to hang.
+        cache.setCloser(chain -> {
+            closed.add(chain);
+            try {
+                Thread.sleep(1);
+            } catch (InterruptedException _) {
+                Thread.currentThread().interrupt();
+            }
+        });
+
+        var deadline = System.currentTimeMillis() + 15_000;
+        var errors = Collections.synchronizedList(new ArrayList<Throwable>());
+        var threads = new ArrayList<Thread>();
+        for (int i = 0; i < 8; i++) {
+            int worker = i;
+            var t = Thread.startVirtualThread(() -> {
+                try {
+                    for (int n = 0; n < 200; n++) {
+                        int attempt = n;
+                        var k = key("s" + (worker % 3), (n % 5) + 1L);
+                        if (worker % 4 == 3) {
+                            cache.evictServer((long) (n % 5) + 1);
+                        } else {
+                            try {
+                                var borrowed = cache.acquire(k, () -> "c" + builds.incrementAndGet(), c -> attempt % 7 != 0);
+                                cache.release(borrowed);
+                            } catch (IllegalStateException full) {
+                                // The only legal rejection under contention: everything in use and no room.
+                                assertThat(full).hasMessageContaining("connection cache is full");
+                            }
+                        }
+                        if (worker % 5 == 0) {
+                            cache.sweep(Instant.now().plusSeconds(2));
+                        }
+                        if (System.currentTimeMillis() > deadline) {
+                            throw new IllegalStateException("possible deadlock");
+                        }
+                    }
+                } catch (Throwable ex) {
+                    errors.add(ex);
+                }
+            });
+            threads.add(t);
+        }
+        for (Thread t : threads) {
+            t.join(30_000);
+            assertThat(t.isAlive()).as("worker finished").isFalse();
+        }
+        assertThat(errors).isEmpty();
+    }
 }

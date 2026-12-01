@@ -99,7 +99,10 @@ public class ServerController {
     @DeleteMapping("/{id}")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void delete(@PathVariable Long id) {
-        serverRepository.delete(requireServer(id));
+        requireServer(id);
+        // Through the service, not the repository: a deletion must close cached chains that still carry
+        // this server's authenticated transport.
+        serverManagementService.removeServerById(id);
     }
 
     private ServerEntity requireServer(Long id) {

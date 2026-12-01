@@ -16,7 +16,7 @@ spring:
       - Use tool `execute`
       - Describe what you are doing and what you expects in `description` argument
       - Default timeout 30 sec, can override
-      - Each `execute` creates new SSH session. No manual cleanup needed.
+      - Each `execute` opens one SSH session per command over a connection cached for your sessionId; connections are reused and cleaned up automatically. Keep the sessionId constant to benefit.
       Also read ssh-specific skills if any.
   datasource:
     url: /* Должен быть указан. */

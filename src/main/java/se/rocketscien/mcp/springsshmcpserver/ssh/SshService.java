@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
@@ -16,7 +17,9 @@ import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
+import net.schmizz.keepalive.KeepAliveProvider;
 import net.schmizz.keepalive.KeepAliveRunner;
+import net.schmizz.sshj.DefaultConfig;
 import net.schmizz.sshj.SSHClient;
 import net.schmizz.sshj.connection.channel.direct.Session;
 import net.schmizz.sshj.transport.verification.PromiscuousVerifier;
@@ -84,24 +87,29 @@ public class SshService {
                  abbreviate(command));
 
         var key = new ChainKey(sessionId, chain.stream().map(ServerEntity::getId).toList());
+        var built = new AtomicBoolean();
         CachedChain<List<SSHClient>> borrowed = null;
         try {
-            borrowed = connectionCache.acquire(key, () -> buildChain(chain), SshService::isAlive);
+            borrowed = connectionCache.acquire(key, () -> {
+                built.set(true);
+                return buildChain(chain);
+            }, SshService::isAlive);
+            if (!built.get()) {
+                log.info("Reusing cached connection chain to {}:{}", host, port);
+            }
             var clients = borrowed.chain();
             return executeInternal(clients.get(clients.size() - 1), effectiveCommand, timeoutSeconds);
         } catch (ChainBuildException ex) {
-            if (borrowed != null) {
-                connectionCache.invalidate(key);
-            }
+            // The builder failed: nothing was borrowed, the entry keeps its empty slot for the next attempt.
             Throwable cause = ex.getCause();
             log.error("SSH I/O failure on {}:{} - {}", host, port, describe(cause), cause);
             throw new RuntimeException("SSH connection error (connection lost or channel rejected): "
                     + describe(cause), ex);
         } catch (Exception ex) {
             if (borrowed != null) {
-                connectionCache.invalidate(key);
+                connectionCache.invalidate(borrowed);
             }
-            // executeInternal throws IOException sneakily; both are the lost-connection branch.
+            // executeInternal throws IOException sneakily; a lost transport is the connection-error branch.
             if (ex instanceof IOException) {
                 log.error("SSH I/O failure on {}:{} - {}", host, port, describe(ex), ex);
                 throw new RuntimeException("SSH connection error (connection lost or channel rejected): "
@@ -118,7 +126,8 @@ public class SshService {
 
     /**
      * Opens one connection per hop and authenticates each, newest last. On any failure the partial chain is
-     * closed here, so a chain handed to the cache is always complete. A hop that cannot be reached or
+     * closed here, so a chain handed to the cache is always complete and no socket leaks on a mid-chain
+     * failure (a refused hop, a rejected key, an undecryptable secret). A hop that cannot be reached or
      * authenticated is reported as {@link ChainBuildException} carrying the original {@link IOException}.
      */
     private List<SSHClient> buildChain(List<ServerEntity> chain) {
@@ -126,7 +135,7 @@ public class SshService {
         try {
             SSHClient previous = null;
             for (ServerEntity hop : chain) {
-                SSHClient client = newClient();
+                SSHClient client = newClient(cacheProperties.keepAliveInterval().toSeconds());
                 clients.add(client);
                 if (previous == null) {
                     log.info("Connecting to {}:{} as {}", hop.getHost(), hop.getPort(), hop.getUsername());
@@ -137,11 +146,6 @@ public class SshService {
                 }
                 log.info("Connected successfully to {}:{}", hop.getHost(), hop.getPort());
                 authenticate(client, hop);
-                var keepAlive = client.getConnection().getKeepAlive();
-                keepAlive.setKeepAliveInterval((int) cacheProperties.keepAliveInterval().toSeconds());
-                if (keepAlive instanceof KeepAliveRunner runner) {
-                    runner.setMaxAliveCount(KEEP_ALIVE_MISSED_BEFORE_DISCONNECT);
-                }
                 previous = client;
             }
             chainBuildCount.incrementAndGet();
@@ -149,13 +153,16 @@ public class SshService {
         } catch (IOException ex) {
             clients.forEach(SshService::closeQuietly);
             throw new ChainBuildException(ex);
+        } catch (RuntimeException | Error ex) {
+            clients.forEach(SshService::closeQuietly);
+            throw ex;
         }
     }
 
     private static final class ChainBuildException extends RuntimeException {
 
         ChainBuildException(IOException cause) {
-            super(cause);
+            super(cause.getMessage(), cause);
         }
     }
 
@@ -163,7 +170,7 @@ public class SshService {
         return clients.stream().allMatch(SSHClient::isConnected);
     }
 
-    /** Chains that finished building but sit unused beyond the idle TTL, and every closed transport. */
+    /** Total number of connection chains this service built (hits and rebuilds alike); observability seam. */
     public long chainBuildCount() {
         return chainBuildCount.get();
     }
@@ -190,9 +197,21 @@ public class SshService {
         connectionCache.closeAll();
     }
 
-    private static SSHClient newClient() {
-        SSHClient client = new SSHClient();
+    /**
+     * The keep-alive thread is started by {@code SSHClient.onConnect()} only if the interval is set before
+     * {@code connect}, so it is configured here, and the {@link KeepAliveProvider#KEEP_ALIVE} provider is
+     * chosen because only its {@code keepalive@openssh.com} runner honours {@code maxAliveCount}.
+     */
+    private static SSHClient newClient(long keepAliveIntervalSeconds) {
+        DefaultConfig config = new DefaultConfig();
+        config.setKeepAliveProvider(KeepAliveProvider.KEEP_ALIVE);
+        SSHClient client = new SSHClient(config);
         client.addHostKeyVerifier(new PromiscuousVerifier());
+        var keepAlive = client.getConnection().getKeepAlive();
+        keepAlive.setKeepAliveInterval((int) keepAliveIntervalSeconds);
+        if (keepAlive instanceof KeepAliveRunner runner) {
+            runner.setMaxAliveCount(KEEP_ALIVE_MISSED_BEFORE_DISCONNECT);
+        }
         return client;
     }
 
