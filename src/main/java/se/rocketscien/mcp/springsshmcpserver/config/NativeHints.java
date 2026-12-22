@@ -27,6 +27,8 @@ public class NativeHints implements RuntimeHintsRegistrar {
         hints.resources().registerPattern("www.liquibase.org/xml/ns/dbchangelog/**");
 
         registerClasspathTypes(hints, classLoader, "liquibase/", MemberCategory.INVOKE_PUBLIC_METHODS);
+        // DTO records of the tools, REST controllers and the dto package are serialized by Jackson at runtime
+        registerClasspathTypes(hints, classLoader, "se/rocketscien/mcp/springsshmcpserver/", MemberCategory.INVOKE_PUBLIC_METHODS);
     }
 
     private static void registerClasspathTypes(RuntimeHints hints, ClassLoader classLoader,
