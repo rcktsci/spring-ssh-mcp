@@ -1,0 +1,31 @@
+# Build stage: GraalVM (JDK + native-image) and the Maven wrapper.
+# AOT processing starts the application context, so Liquibase/Hibernate need a live
+# PostgreSQL at build time: pass SPRING_DATASOURCE_* build args
+# (e.g. docker build --network host with a local postgres).
+FROM ghcr.io/graalvm/native-image-community:25 AS build
+
+WORKDIR /workspace
+
+COPY .mvn/ .mvn/
+COPY mvnw pom.xml ./
+RUN --mount=type=cache,target=/root/.m2 ./mvnw -B -q dependency:go-offline
+
+COPY src/ src/
+
+ARG SPRING_DATASOURCE_URL
+ARG SPRING_DATASOURCE_USERNAME
+ARG SPRING_DATASOURCE_PASSWORD
+ENV SPRING_DATASOURCE_URL=$SPRING_DATASOURCE_URL \
+    SPRING_DATASOURCE_USERNAME=$SPRING_DATASOURCE_USERNAME \
+    SPRING_DATASOURCE_PASSWORD=$SPRING_DATASOURCE_PASSWORD
+
+RUN --mount=type=cache,target=/root/.m2 ./mvnw -B -Pnative -DskipTests package
+
+# Runtime stage: no JDK, no Maven, no shell - just the native executable on glibc
+FROM gcr.io/distroless/base-debian12:latest
+
+WORKDIR /application
+COPY --from=build /workspace/target/ssh-mcp /application/ssh-mcp
+
+EXPOSE 8080
+ENTRYPOINT ["/application/ssh-mcp"]
